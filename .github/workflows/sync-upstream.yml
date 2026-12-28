@@ -7,11 +7,11 @@ permissions:
 
 on:
   schedule:
-    - cron: "0 0 * * *" # every day
+    - cron: "0 0 * * *"
   workflow_dispatch:
     inputs:
       confirm_breaking_update:
-        description: "I have reviewed any compatibility update notice and agree to apply it if present / 我已阅读可能存在的兼容性更新公告，并同意在有此类更新时应用"
+        description: "I have reviewed any compatibility update notice and agree to apply it if present"
         required: true
         default: false
         type: boolean
@@ -25,13 +25,13 @@ jobs:
     name: Sync latest commits from upstream repo
     runs-on: ubuntu-latest
     if: ${{ github.event.repository.fork }}
-
     steps:
       - name: Checkout target repo
         uses: actions/checkout@v6
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Check breaking update policy
         id: breaking_guard
@@ -42,16 +42,37 @@ jobs:
           ALLOW_BREAKING_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.confirm_breaking_update == true }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh check
 
-      - name: Sync upstream changes
+      # Default GITHUB_TOKEN cannot push changes under .github/workflows.
+      # Sync the upstream tree excluding that directory, keep this fork's
+      # workflow files, and record upstream as a merge parent so the next
+      # run can tell it is up to date.
+      - name: Sync upstream changes (excluding workflows)
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: false
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          ORIG=$(git rev-parse HEAD)
+          git fetch --no-tags https://github.com/MarSeventh/CloudFlare-ImgBed.git main
+          UP=$(git rev-parse FETCH_HEAD)
+          echo "orig=$ORIG upstream=$UP"
+          if git merge-base --is-ancestor "$UP" "$ORIG"; then
+            echo "Already up to date with upstream."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout "$UP" -- .
+          git checkout "$ORIG" -- .github/workflows
+          git ls-tree -r --name-only "$UP" .github/workflows | while read -r f; do
+            git cat-file -e "$ORIG:$f" 2>/dev/null || rm -f "$f"
+          done
+          git add -A
+          TREE=$(git write-tree)
+          COMMIT=$(git commit-tree "$TREE" -p "$ORIG" -p "$UP" -m "Sync upstream MarSeventh/CloudFlare-ImgBed@${UP:0:7} (excluding .github/workflows)")
+          git reset --hard "$COMMIT"
+          git push origin main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
@@ -60,25 +81,7 @@ jobs:
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
       - name: Trigger Worker deploy
-        if: steps.sync.outcome == 'success'
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
-
-      - name: Sync failure guidance
-        if: failure() && steps.sync.outcome == 'failure'
-        run: |
-          {
-            echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
-            echo
-            echo "上游同步步骤未能完成。若上游近期修改了 workflow 文件，GitHub 可能会暂停包含 workflow 变更的自动同步；也可能是当前 Fork 的 Actions 权限或同步权限发生了变化。"
-            echo
-            echo "The upstream synchronization step could not be completed. If the upstream workflow files changed recently, GitHub may pause automatic synchronization that includes workflow changes. The issue may also be related to Actions or synchronization permissions in this fork."
-            echo
-            echo "建议先在 GitHub 页面手动执行一次 **Sync fork**，确认 Actions 具有读写权限后，再重新运行本工作流。"
-            echo
-            echo "Please manually use **Sync fork** on GitHub, confirm that Actions has read and write permissions, and then rerun this workflow."
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "[Error] 上游同步未能完成。若上游近期修改了 workflow 文件，请先在 GitHub 页面手动执行一次 Sync Fork，然后重新运行本工作流。"
-          echo "[Error] The upstream sync could not be completed. If the upstream workflow files changed recently, manually run Sync Fork on GitHub and then rerun this workflow."
-          exit 1
